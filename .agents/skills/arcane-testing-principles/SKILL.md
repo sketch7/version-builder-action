@@ -1,6 +1,6 @@
 ---
 name: arcane-testing-principles
-description: "Use when writing, reviewing, or planning unit/integration tests in any Arcane repo, regardless of stack (.NET, Angular/ngx, Node, or otherwise). Covers cutting test boilerplate via shared helpers, preferring data-driven/table tests over near-duplicate cases, League of Legends-themed test fixtures, RED-GREEN TDD discipline, testing at module boundaries instead of every internal unit, and pruning tests that don't earn their keep. For .NET syntax/tooling see arcane-dotnet-testing; for Angular/ngx syntax/tooling see arcane-ngx-testing."
+description: "Use when deciding what or how to test in Arcane repos, including regression coverage, table-driven cases, fixtures, and tests at module boundaries."
 ---
 
 # Arcane Testing Principles
