@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 
 import { loadLiveTags, loadResolvedReleaseState, validateResolvedRelease } from "../src/release-preflight";
-import type { ReleasePreflightClient } from "../src/release-preflight";
+import type { ReleasePreflightClient, ReleaseState } from "../src/release-preflight";
 
 const EXPECTED_SHA = "a".repeat(40);
 const OTHER_SHA = "b".repeat(40);
@@ -95,9 +95,13 @@ function createClient(overrides: Partial<ReleasePreflightClient> = {}): ReleaseP
 		listTagPages: () => tagPages(tagPage("v1.2.3")),
 		getGitObject: async sha => ({ type: "commit", sha }),
 		listReleasePages: () => tagPages(releasePage()),
-		compareCommits: async () => ({ status: "ahead", merge_base_commit: { sha: EXPECTED_SHA } }),
+		compareCommits: async () => comparison(),
 		...overrides,
 	};
+}
+
+function comparison(...files: unknown[]): Record<string, unknown> {
+	return { status: "ahead", merge_base_commit: { sha: EXPECTED_SHA }, files };
 }
 
 function withReleasePages(client: ReleasePreflightClient, ...pages: unknown[]): ReleasePreflightClient {
@@ -388,7 +392,7 @@ describe("validateResolvedRelease", () => {
 
 describe("a prerelease whose branch moved on", () => {
 	const lateInput = { branch: "main", exactTag: "v1.2.3-rc.9", prereleaseSha: EXPECTED_SHA };
-	const lateValidation = { ...validationInput, version: "1.2.3-rc.9" };
+	const lateValidation = { ...validationInput, version: "1.2.3-rc.9", isFirstAttempt: true };
 
 	function createLateClient(tags: string[] = [], overrides: Partial<ReleasePreflightClient> = {}): ReleasePreflightClient {
 		return createClient({
@@ -408,7 +412,7 @@ describe("a prerelease whose branch moved on", () => {
 		const client = createLateClient([], {
 			compareCommits: async (...commits) => {
 				compared.push(commits);
-				return { status: "ahead", merge_base_commit: { sha: EXPECTED_SHA } };
+				return comparison({ filename: "README.md" });
 			},
 		});
 
@@ -437,7 +441,7 @@ describe("a prerelease whose branch moved on", () => {
 	});
 
 	test("compares counters numerically for a dash delimiter and a suffixed tag template", async () => {
-		const input = { ...validationInput, version: "1.2.3-dev-9", tagTmpl: "app-{major}-build" };
+		const input = { ...lateValidation, version: "1.2.3-dev-9", tagTmpl: "app-{major}-build" };
 		const state = await loadResolvedReleaseState({ ...lateInput, exactTag: "app-1.2.3-dev-9-build" }, createLateClient(["app-1.2.3-dev-10-build"]));
 
 		expect(() => validateResolvedRelease(input, state)).toThrow("superseded");
@@ -448,10 +452,37 @@ describe("a prerelease whose branch moved on", () => {
 		["behind", OTHER_SHA],
 		["ahead", OTHER_SHA],
 	])("rejects a commit that is not on the branch (%s)", async (status, sha) => {
-		const client = createLateClient([], { compareCommits: async () => ({ status, merge_base_commit: { sha } }) });
+		const client = createLateClient([], { compareCommits: async () => ({ ...comparison(), status, merge_base_commit: { sha } }) });
 		const state = await loadResolvedReleaseState(lateInput, client);
 
 		expect(() => validateResolvedRelease(lateValidation, state)).toThrow("no longer on the branch");
+	});
+
+	test.each([
+		["changed", { filename: ".github/workflows/cd.yml" }],
+		["renamed away", { filename: "docs/cd.yml", previous_filename: ".github/workflows/cd.yml" }],
+	])("rejects a commit it cannot tag because a workflow was %s", async (_name, file) => {
+		const client = createLateClient([], { compareCommits: async () => comparison({ filename: "README.md" }, file) });
+		const state = await loadResolvedReleaseState(lateInput, client);
+
+		expect(() => validateResolvedRelease(lateValidation, state)).toThrow("cannot be tagged: '.github/workflows/cd.yml'");
+	});
+
+	test("rejects a file list that reached GitHub's limit", async () => {
+		const files = Array.from({ length: 300 }, (_, index) => ({ filename: `src/${index}.ts` }));
+		const load = async (list: unknown[]): Promise<ReleaseState> =>
+			loadResolvedReleaseState(lateInput, createLateClient([], { compareCommits: async () => comparison(...list) }));
+		const complete = await load(files.slice(1));
+		const cut = await load(files);
+
+		expect(validateResolvedRelease(lateValidation, complete)).toMatchObject({ exactTag: "v1.2.3-rc.9" });
+		expect(() => validateResolvedRelease(lateValidation, cut)).toThrow("300 or more changed files");
+	});
+
+	test.each([false, undefined])("rejects a re-run (isFirstAttempt=%s)", async isFirstAttempt => {
+		const state = await loadResolvedReleaseState(lateInput, createLateClient());
+
+		expect(() => validateResolvedRelease({ ...lateValidation, isFirstAttempt }, state)).toThrow("which a re-run requires");
 	});
 
 	test("a stable release still requires the branch head", async () => {
@@ -473,12 +504,15 @@ describe("a prerelease whose branch moved on", () => {
 		).rejects.toBe(error);
 	});
 
-	test.each([null, {}, { status: "ahead" }, { status: "ahead", merge_base_commit: { sha: "not-a-sha" } }])(
-		"rejects a malformed comparison: %j",
-		async comparison => {
-			await expect(loadResolvedReleaseState(lateInput, createLateClient([], { compareCommits: async () => comparison }))).rejects.toThrow(
-				"Malformed",
-			);
-		},
-	);
+	test.each([
+		null,
+		{},
+		{ ...comparison(), status: undefined },
+		{ ...comparison(), merge_base_commit: { sha: "not-a-sha" } },
+		{ ...comparison(), files: undefined },
+		comparison({ previous_filename: "README.md" }),
+		comparison({ filename: "README.md", previous_filename: 42 }),
+	])("rejects a malformed comparison: %j", async malformed => {
+		await expect(loadResolvedReleaseState(lateInput, createLateClient([], { compareCommits: async () => malformed }))).rejects.toThrow("Malformed");
+	});
 });

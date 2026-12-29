@@ -1,6 +1,6 @@
 import * as core from "@actions/core";
 import * as github from "@actions/github";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { run } from "../src/main";
 import { getCommitCountSinceFileChange, getCommitCountSinceMergeBase, listTagNames } from "../src/utils";
@@ -207,7 +207,7 @@ function mockOctokit(
 			},
 			repos: {
 				listReleases,
-				compareCommitsWithBasehead: vi.fn(async () => ({ data: { status: "ahead", merge_base_commit: { sha: EXPECTED_SHA } } })),
+				compareCommitsWithBasehead: vi.fn(async () => ({ data: { status: "ahead", merge_base_commit: { sha: EXPECTED_SHA }, files: [] } })),
 			},
 		},
 	};
@@ -221,6 +221,10 @@ async function* failingTagPages(error: Error): AsyncGenerator<unknown> {
 }
 
 describe("release preflight", () => {
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
 	test("version-only default-branch bumps stop before version resolution", async () => {
 		mockPreflightInputs({ version: "", "package-json-dir": "src/management" });
 		mockOctokit();
@@ -349,6 +353,7 @@ describe("release preflight", () => {
 			failure: "not the current branch head",
 		},
 	])("fails a run whose branch moved on when $name", async ({ inputs, tag, failure }) => {
+		vi.stubEnv("GITHUB_RUN_ATTEMPT", "1");
 		mockPreflightInputs(inputs);
 		mockOctokit({ branchSha: "b".repeat(40), pages: [tagPage(tag)] });
 
@@ -358,7 +363,19 @@ describe("release preflight", () => {
 		expect(core.setOutput).not.toHaveBeenCalled();
 	});
 
+	test.each(["2", "", "1x", undefined])("fails a run whose branch moved on when the run attempt is %j", async attempt => {
+		vi.stubEnv("GITHUB_RUN_ATTEMPT", attempt);
+		mockPreflightInputs({ "preid-branches": "v3:rc" });
+		mockOctokit({ branchSha: "b".repeat(40), pages: [tagPage("v2.0.0")] });
+
+		await run();
+
+		expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining("which a re-run requires"));
+		expect(core.setOutput).not.toHaveBeenCalled();
+	});
+
 	test("publishes a queued prerelease after its branch moved on", async () => {
+		vi.stubEnv("GITHUB_RUN_ATTEMPT", "1");
 		mockPreflightInputs({ "preid-branches": "v3:rc" });
 		mockOctokit({ branchSha: "b".repeat(40), pages: [tagPage("v3.0.0-rc.3")] });
 		vi.mocked(getCommitCountSinceFileChange).mockReturnValueOnce(4);

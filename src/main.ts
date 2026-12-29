@@ -246,7 +246,11 @@ export async function run(): Promise<void> {
 				candidateState?.exactTag === exactTag
 					? candidateState
 					: await loadResolvedReleaseState({ branch, exactTag, prereleaseSha }, preflight.client);
-			releaseValidation = validateResolvedRelease({ expectedSha: preflight.expectedSha, version: buildVersion, tagTmpl }, releaseState);
+			const isFirstAttempt = process.env.GITHUB_RUN_ATTEMPT === "1";
+			releaseValidation = validateResolvedRelease(
+				{ expectedSha: preflight.expectedSha, version: buildVersion, tagTmpl, isFirstAttempt },
+				releaseState,
+			);
 		} catch (error) {
 			core.setFailed(getErrorMessage(error));
 			return;

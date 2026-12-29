@@ -3,6 +3,9 @@ import type { CanonicalVersion } from "./utils";
 
 const COMMIT_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const TAG_REF_PREFIX = "refs/tags/";
+const WORKFLOWS_PATH = ".github/workflows/";
+/** GitHub silently cuts a comparison's file list at this length. */
+const MAX_COMPARED_FILES = 300;
 
 export interface ExistingRelease {
 	draft: boolean;
@@ -12,6 +15,8 @@ export interface ExistingRelease {
 /** What decides whether a prerelease may still publish after its branch moved on. */
 export interface LateReleaseState {
 	isOnBranch: boolean;
+	/** Paths that differ from the branch head, old names of renames included; `null` when GitHub cut the list. */
+	changedPaths: string[] | null;
 	tags: string[];
 }
 
@@ -41,6 +46,8 @@ export interface ValidateResolvedReleaseInput {
 	expectedSha: string;
 	version: string;
 	tagTmpl: string;
+	/** Only a run's first attempt may publish a prerelease after its branch moved on. */
+	isFirstAttempt?: boolean;
 }
 
 /**
@@ -173,17 +180,33 @@ async function loadExistingRelease(client: ReleasePreflightClient, exactTag: str
 	return matchingRelease;
 }
 
-async function isAncestor(client: ReleasePreflightClient, sha: string, branchSha: string): Promise<boolean> {
+function readChangedPaths(value: unknown): string[] {
+	if (!isRecord(value) || typeof value.filename !== "string") {
+		throw new Error("Malformed changed file from GitHub");
+	}
+	if (value.previous_filename === undefined) {
+		return [value.filename];
+	}
+	if (typeof value.previous_filename !== "string") {
+		throw new Error("Malformed changed file from GitHub");
+	}
+	return [value.filename, value.previous_filename];
+}
+
+async function compareWithBranch(client: ReleasePreflightClient, sha: string, branchSha: string): Promise<Omit<LateReleaseState, "tags">> {
 	const comparison = await client.compareCommits(sha, branchSha);
-	if (!isRecord(comparison) || !isRecord(comparison.merge_base_commit) || typeof comparison.status !== "string") {
+	if (!isRecord(comparison) || !isRecord(comparison.merge_base_commit) || typeof comparison.status !== "string" || !Array.isArray(comparison.files)) {
 		throw new Error("Malformed commit comparison from GitHub");
 	}
-	return comparison.status === "ahead" && readSha(comparison.merge_base_commit.sha, "merge base") === sha;
+	return {
+		isOnBranch: comparison.status === "ahead" && readSha(comparison.merge_base_commit.sha, "merge base") === sha,
+		changedPaths: comparison.files.length >= MAX_COMPARED_FILES ? null : comparison.files.flatMap(readChangedPaths),
+	};
 }
 
 async function loadLateReleaseState(client: ReleasePreflightClient, sha: string, branchSha: string): Promise<LateReleaseState> {
-	const [isOnBranch, tags] = await Promise.all([isAncestor(client, sha, branchSha), loadLiveTags(client)]);
-	return { isOnBranch, tags };
+	const [comparison, tags] = await Promise.all([compareWithBranch(client, sha, branchSha), loadLiveTags(client)]);
+	return { ...comparison, tags };
 }
 
 /** Inspects only the state that can be evaluated after the exact version is resolved. */
@@ -273,12 +296,27 @@ function isSupersededBy(version: CanonicalVersion, other: CanonicalVersion): boo
 }
 
 /** A queued prerelease may publish after its branch moved on, as long as it cannot replace a newer release. */
-function validateLateRelease({ expectedSha: sha, tagTmpl }: ValidateResolvedReleaseInput, version: CanonicalVersion, late?: LateReleaseState): void {
+function validateLateRelease(input: ValidateResolvedReleaseInput, version: CanonicalVersion, late?: LateReleaseState): void {
+	const { expectedSha: sha, tagTmpl } = input;
 	if (!version.isPrerelease || late === undefined) {
 		throw new Error(`Release SHA '${sha}' is not the current branch head`);
 	}
+	// A newer version can be published but untagged, which a re-run would silently replace.
+	if (!input.isFirstAttempt) {
+		throw new Error(`Release SHA '${sha}' is not the current branch head, which a re-run requires; start a new run on the branch instead`);
+	}
 	if (!late.isOnBranch) {
 		throw new Error(`Release SHA '${sha}' is no longer on the branch`);
+	}
+	// GITHUB_TOKEN may not tag such a commit, so the package would be published without its tag.
+	if (late.changedPaths === null) {
+		throw new Error(
+			`Release SHA '${sha}' is too far behind the branch head to rule out workflow changes (${MAX_COMPARED_FILES} or more changed files)`,
+		);
+	}
+	const workflowPath = late.changedPaths.find(path => path.startsWith(WORKFLOWS_PATH));
+	if (workflowPath !== undefined) {
+		throw new Error(`Release SHA '${sha}' cannot be tagged: '${workflowPath}' has changed on the branch since`);
 	}
 	const newerTag = late.tags.find(tag => {
 		const other = parseReleaseTag(tag, tagTmpl);

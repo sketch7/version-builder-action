@@ -20205,6 +20205,9 @@ function resolveVersionConflict(input) {
 
 const COMMIT_SHA$1 = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const TAG_REF_PREFIX = "refs/tags/";
+const WORKFLOWS_PATH = ".github/workflows/";
+/** GitHub silently cuts a comparison's file list at this length. */
+const MAX_COMPARED_FILES = 300;
 function isRecord(value) {
 	return typeof value === "object" && value !== null;
 }
@@ -20278,15 +20281,24 @@ async function loadExistingRelease(client, exactTag) {
 	}
 	return matchingRelease;
 }
-async function isAncestor(client, sha, branchSha) {
+function readChangedPaths(value) {
+	if (!isRecord(value) || typeof value.filename !== "string") throw new Error("Malformed changed file from GitHub");
+	if (value.previous_filename === void 0) return [value.filename];
+	if (typeof value.previous_filename !== "string") throw new Error("Malformed changed file from GitHub");
+	return [value.filename, value.previous_filename];
+}
+async function compareWithBranch(client, sha, branchSha) {
 	const comparison = await client.compareCommits(sha, branchSha);
-	if (!isRecord(comparison) || !isRecord(comparison.merge_base_commit) || typeof comparison.status !== "string") throw new Error("Malformed commit comparison from GitHub");
-	return comparison.status === "ahead" && readSha(comparison.merge_base_commit.sha, "merge base") === sha;
+	if (!isRecord(comparison) || !isRecord(comparison.merge_base_commit) || typeof comparison.status !== "string" || !Array.isArray(comparison.files)) throw new Error("Malformed commit comparison from GitHub");
+	return {
+		isOnBranch: comparison.status === "ahead" && readSha(comparison.merge_base_commit.sha, "merge base") === sha,
+		changedPaths: comparison.files.length >= MAX_COMPARED_FILES ? null : comparison.files.flatMap(readChangedPaths)
+	};
 }
 async function loadLateReleaseState(client, sha, branchSha) {
-	const [isOnBranch, tags] = await Promise.all([isAncestor(client, sha, branchSha), loadLiveTags(client)]);
+	const [comparison, tags] = await Promise.all([compareWithBranch(client, sha, branchSha), loadLiveTags(client)]);
 	return {
-		isOnBranch,
+		...comparison,
 		tags
 	};
 }
@@ -20359,9 +20371,14 @@ function isSupersededBy(version, other) {
 	return (order || compareDecimalStrings(candidate.counter, current.counter)) > 0;
 }
 /** A queued prerelease may publish after its branch moved on, as long as it cannot replace a newer release. */
-function validateLateRelease({ expectedSha: sha, tagTmpl }, version, late) {
+function validateLateRelease(input, version, late) {
+	const { expectedSha: sha, tagTmpl } = input;
 	if (!version.isPrerelease || late === void 0) throw new Error(`Release SHA '${sha}' is not the current branch head`);
+	if (!input.isFirstAttempt) throw new Error(`Release SHA '${sha}' is not the current branch head, which a re-run requires; start a new run on the branch instead`);
 	if (!late.isOnBranch) throw new Error(`Release SHA '${sha}' is no longer on the branch`);
+	if (late.changedPaths === null) throw new Error(`Release SHA '${sha}' is too far behind the branch head to rule out workflow changes (${MAX_COMPARED_FILES} or more changed files)`);
+	const workflowPath = late.changedPaths.find((path) => path.startsWith(WORKFLOWS_PATH));
+	if (workflowPath !== void 0) throw new Error(`Release SHA '${sha}' cannot be tagged: '${workflowPath}' has changed on the branch since`);
 	const newerTag = late.tags.find((tag) => {
 		const other = parseReleaseTag(tag, tagTmpl);
 		return other !== null && isSupersededBy(version, other);
@@ -20636,10 +20653,12 @@ async function run() {
 			exactTag,
 			prereleaseSha
 		}, preflight.client);
+		const isFirstAttempt = process.env.GITHUB_RUN_ATTEMPT === "1";
 		releaseValidation = validateResolvedRelease({
 			expectedSha: preflight.expectedSha,
 			version: buildVersion,
-			tagTmpl
+			tagTmpl,
+			isFirstAttempt
 		}, releaseState);
 	} catch (error) {
 		setFailed(getErrorMessage(error));
