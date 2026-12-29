@@ -63,6 +63,8 @@ function getPreflightContext(token: string): PreflightContext {
 		listTagPages: () => octokit.paginate.iterator(octokit.rest.git.listMatchingRefs, { ...repo, ref: "tags/" }),
 		getGitObject: async tagSha => (await octokit.rest.git.getTag({ ...repo, tag_sha: tagSha })).data,
 		listReleasePages: () => octokit.paginate.iterator(octokit.rest.repos.listReleases, { ...repo }),
+		compareCommits: async (base, head) =>
+			(await octokit.rest.repos.compareCommitsWithBasehead({ ...repo, basehead: `${base}...${head}`, per_page: 1 })).data,
 	};
 
 	return { branch, expectedSha: sha, client };
@@ -238,9 +240,17 @@ export async function run(): Promise<void> {
 	if (preflight !== null) {
 		try {
 			const { exactTag } = formatReleaseTags(buildVersion, tagTmpl);
+			// Counters from counter-base-ref can drop when the base ref advances, so those previews must be the branch head.
+			const prereleaseSha = isPreRel && !counterBaseRef ? preflight.expectedSha : undefined;
 			const releaseState =
-				candidateState?.exactTag === exactTag ? candidateState : await loadResolvedReleaseState({ branch, exactTag }, preflight.client);
-			releaseValidation = validateResolvedRelease({ expectedSha: preflight.expectedSha, version: buildVersion, tagTmpl }, releaseState);
+				candidateState?.exactTag === exactTag
+					? candidateState
+					: await loadResolvedReleaseState({ branch, exactTag, prereleaseSha }, preflight.client);
+			const isFirstAttempt = process.env.GITHUB_RUN_ATTEMPT === "1";
+			releaseValidation = validateResolvedRelease(
+				{ expectedSha: preflight.expectedSha, version: buildVersion, tagTmpl, isFirstAttempt },
+				releaseState,
+			);
 		} catch (error) {
 			core.setFailed(getErrorMessage(error));
 			return;
