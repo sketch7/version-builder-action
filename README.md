@@ -294,6 +294,24 @@ An existing exact tag is accepted only when it matches the triggering commit
 and has no GitHub Release yet. Stable retries reuse that allocated version,
 including an automatically bumped hotfix, instead of allocating another patch.
 A completed release fails before publication, even for the same commit.
+
+The triggering commit must be the branch head, with one exception: a prerelease
+whose branch moved on while its run was queued still publishes, so a later push
+that starts no release run (for example a docs-only commit) cannot leave the
+queued changes unreleased. This needs all of the following:
+
+- The commit is still on the branch; a force-pushed away commit fails.
+- No newer prerelease with the same preid is tagged, and no stable release of
+  the same or a higher version. Re-running an old run therefore fails instead of
+  moving its dist-tag back.
+- `counter-base-ref` is empty, because those counters can drop when the base
+  ref advances.
+
+Git tags are what marks a version as released. Run publication and tagging
+in order, one run at a time, e.g. with a workflow-level `concurrency` group that
+does not cancel, and `queue: max` to keep every queued run. If a run published
+but failed before tagging, finish that run before re-running an older one.
+
 A final exact tag pointing to another commit, a draft release, or the wrong
 release kind also fails. The `bump-patch` policy can allocate a free stable
 patch when earlier tags belong to other commits.
@@ -302,9 +320,9 @@ returned version, skip publication when `skip-publish` is `true`, and do not
 rerun publication for a completed release.
 Preflight cannot remove races introduced by later mutations: immediately before
 creating/moving Git tags or marking a release latest, revalidate the branch
-head and relevant release/tag state. Do not recalculate the version during that
-finalization. The action never creates, updates, or deletes Git tags or GitHub
-Releases.
+head (for a stable release) and relevant release/tag state. Do not recalculate
+the version during that finalization. The action never creates, updates, or
+deletes Git tags or GitHub Releases.
 
 ### Upgrading to v4
 

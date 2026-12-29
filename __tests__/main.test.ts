@@ -207,6 +207,7 @@ function mockOctokit(
 			},
 			repos: {
 				listReleases,
+				compareCommitsWithBasehead: vi.fn(async () => ({ data: { status: "ahead", merge_base_commit: { sha: EXPECTED_SHA } } })),
 			},
 		},
 	};
@@ -336,6 +337,37 @@ describe("release preflight", () => {
 		expect(core.setOutput).toHaveBeenCalledWith("version", "2.0.0-dev.0");
 		expect(core.setOutput).toHaveBeenCalledWith("isPrerelease", true);
 		expect(octokit.tagIterator).not.toHaveBeenCalled();
+	});
+
+	test.each<{ name: string; inputs: Record<string, string>; tag: string; failure: string }>([
+		{ name: "a newer prerelease is tagged", inputs: { "preid-branches": "v3:rc" }, tag: "v3.0.0-rc.5", failure: "superseded" },
+		{ name: "the release is stable", inputs: {}, tag: "v2.0.0", failure: "not the current branch head" },
+		{
+			name: "counter-base-ref is set",
+			inputs: { "preid-branches": "v3:rc", "counter-base-ref": "origin/main" },
+			tag: "v2.0.0",
+			failure: "not the current branch head",
+		},
+	])("fails a run whose branch moved on when $name", async ({ inputs, tag, failure }) => {
+		mockPreflightInputs(inputs);
+		mockOctokit({ branchSha: "b".repeat(40), pages: [tagPage(tag)] });
+
+		await run();
+
+		expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining(failure));
+		expect(core.setOutput).not.toHaveBeenCalled();
+	});
+
+	test("publishes a queued prerelease after its branch moved on", async () => {
+		mockPreflightInputs({ "preid-branches": "v3:rc" });
+		mockOctokit({ branchSha: "b".repeat(40), pages: [tagPage("v3.0.0-rc.3")] });
+		vi.mocked(getCommitCountSinceFileChange).mockReturnValueOnce(4);
+
+		await run();
+
+		expect(core.setFailed).not.toHaveBeenCalled();
+		expect(core.setOutput).toHaveBeenCalledWith("version", "3.0.0-rc.4");
+		expect(core.setOutput).toHaveBeenCalledWith("tag", "rc");
 	});
 
 	test("enabled resolves a stable bump from paginated live tags and emits validated release tags", async () => {

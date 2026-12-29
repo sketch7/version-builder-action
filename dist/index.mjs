@@ -20278,32 +20278,54 @@ async function loadExistingRelease(client, exactTag) {
 	}
 	return matchingRelease;
 }
+async function isAncestor(client, sha, branchSha) {
+	const comparison = await client.compareCommits(sha, branchSha);
+	if (!isRecord(comparison) || !isRecord(comparison.merge_base_commit) || typeof comparison.status !== "string") throw new Error("Malformed commit comparison from GitHub");
+	return comparison.status === "ahead" && readSha(comparison.merge_base_commit.sha, "merge base") === sha;
+}
+async function loadLateReleaseState(client, sha, branchSha) {
+	const [isOnBranch, tags] = await Promise.all([isAncestor(client, sha, branchSha), loadLiveTags(client)]);
+	return {
+		isOnBranch,
+		tags
+	};
+}
 /** Inspects only the state that can be evaluated after the exact version is resolved. */
 async function loadResolvedReleaseState(input, client) {
 	validateGitTag(input.exactTag);
 	const branchReference = readObjectReference(await client.getRef(`heads/${input.branch}`), "branch reference");
 	if (branchReference.type !== "commit") throw new Error("Malformed branch reference target from GitHub");
-	const [exactTagCommit, existingRelease] = await Promise.all([resolveTagCommit(client, input.exactTag), loadExistingRelease(client, input.exactTag)]);
+	const { exactTag, prereleaseSha } = input;
+	const { sha: branchSha } = branchReference;
+	const [exactTagCommit, existingRelease, lateRelease] = await Promise.all([
+		resolveTagCommit(client, exactTag),
+		loadExistingRelease(client, exactTag),
+		prereleaseSha === void 0 || prereleaseSha === branchSha ? void 0 : loadLateReleaseState(client, prereleaseSha, branchSha)
+	]);
 	return {
-		exactTag: input.exactTag,
-		branchSha: branchReference.sha,
+		exactTag,
+		branchSha,
 		exactTagCommit,
-		existingRelease
+		existingRelease,
+		lateRelease
 	};
+}
+function parseReleaseTag(tag, tagTmpl) {
+	const [prefix, suffix] = tagTmpl.split("{major}");
+	if (!tag.startsWith(prefix) || !tag.endsWith(suffix)) return null;
+	try {
+		return parseCanonicalVersion(tag.slice(prefix.length, suffix ? -suffix.length : void 0));
+	} catch {
+		return null;
+	}
 }
 /** Finds an already allocated stable version for this commit before allocating another patch. */
 async function findReleaseAtCommit(input, tags, client) {
 	const base = parseCanonicalVersion(input.version);
 	formatReleaseTags(input.version, input.tagTmpl);
-	const [prefix, suffix] = input.tagTmpl.split("{major}");
 	const versions = tags.flatMap((tag) => {
-		if (!tag.startsWith(prefix) || !tag.endsWith(suffix)) return [];
-		try {
-			const candidate = parseCanonicalVersion(tag.slice(prefix.length, suffix ? -suffix.length : void 0));
-			return !candidate.isPrerelease && candidate.major === base.major && candidate.minor === base.minor && compareDecimalStrings(candidate.patch, base.patch) >= 0 ? [candidate] : [];
-		} catch {
-			return [];
-		}
+		const candidate = parseReleaseTag(tag, input.tagTmpl);
+		return candidate !== null && !candidate.isPrerelease && candidate.major === base.major && candidate.minor === base.minor && compareDecimalStrings(candidate.patch, base.patch) >= 0 ? [candidate] : [];
 	}).sort((left, right) => compareDecimalStrings(right.patch, left.patch));
 	for (const candidate of versions) {
 		const { exactTag } = formatReleaseTags(candidate.version, input.tagTmpl);
@@ -20323,11 +20345,34 @@ async function findReleaseAtCommit(input, tags, client) {
 	}
 	return null;
 }
+/** Splits `rc.12` into its channel `rc.` and counter `12`, whatever the preid delimiter is. */
+function splitPrerelease({ version }) {
+	return /^[^-]+-(?<channel>.*?)(?<counter>0|[1-9]\d*)$/.exec(version)?.groups;
+}
+/** A stable release supersedes every prerelease up to its version; a prerelease only the older ones in its own channel. */
+function isSupersededBy(version, other) {
+	const order = compareDecimalStrings(other.major, version.major) || compareDecimalStrings(other.minor, version.minor) || compareDecimalStrings(other.patch, version.patch);
+	if (!other.isPrerelease) return order >= 0;
+	const current = splitPrerelease(version);
+	const candidate = splitPrerelease(other);
+	if (current === void 0 || candidate === void 0 || candidate.channel !== current.channel) return false;
+	return (order || compareDecimalStrings(candidate.counter, current.counter)) > 0;
+}
+/** A queued prerelease may publish after its branch moved on, as long as it cannot replace a newer release. */
+function validateLateRelease({ expectedSha: sha, tagTmpl }, version, late) {
+	if (!version.isPrerelease || late === void 0) throw new Error(`Release SHA '${sha}' is not the current branch head`);
+	if (!late.isOnBranch) throw new Error(`Release SHA '${sha}' is no longer on the branch`);
+	const newerTag = late.tags.find((tag) => {
+		const other = parseReleaseTag(tag, tagTmpl);
+		return other !== null && isSupersededBy(version, other);
+	});
+	if (newerTag !== void 0) throw new Error(`Version '${version.version}' is superseded: '${newerTag}' is already tagged and '${sha}' is not the current branch head`);
+}
 function validateResolvedRelease(input, state) {
 	const canonicalVersion = parseCanonicalVersion(input.version);
 	const { exactTag, floatingTag } = formatReleaseTags(canonicalVersion.version, input.tagTmpl);
 	const expectedSha = readSha(input.expectedSha, "expected commit");
-	if (state.branchSha !== expectedSha) throw new Error(`Release SHA '${expectedSha}' is not the current branch head`);
+	if (state.branchSha !== expectedSha) validateLateRelease(input, canonicalVersion, state.lateRelease);
 	if (state.exactTag !== exactTag) throw new Error(`Resolved exact tag '${exactTag}' does not match the inspected exact tag '${state.exactTag}'`);
 	if (state.exactTagCommit !== null && state.exactTagCommit !== expectedSha) throw new Error(`Exact tag '${exactTag}' points to another commit`);
 	if (state.existingRelease !== null) {
@@ -20432,7 +20477,12 @@ function getPreflightContext(token) {
 				...repo,
 				tag_sha: tagSha
 			})).data,
-			listReleasePages: () => octokit.paginate.iterator(octokit.rest.repos.listReleases, { ...repo })
+			listReleasePages: () => octokit.paginate.iterator(octokit.rest.repos.listReleases, { ...repo }),
+			compareCommits: async (base, head) => (await octokit.rest.repos.compareCommitsWithBasehead({
+				...repo,
+				basehead: `${base}...${head}`,
+				per_page: 1
+			})).data
 		}
 	};
 }
@@ -20580,9 +20630,11 @@ async function run() {
 	let releaseValidation = null;
 	if (preflight !== null) try {
 		const { exactTag } = formatReleaseTags(buildVersion, tagTmpl);
+		const prereleaseSha = isPreRel && !counterBaseRef ? preflight.expectedSha : void 0;
 		const releaseState = candidateState?.exactTag === exactTag ? candidateState : await loadResolvedReleaseState({
 			branch,
-			exactTag
+			exactTag,
+			prereleaseSha
 		}, preflight.client);
 		releaseValidation = validateResolvedRelease({
 			expectedSha: preflight.expectedSha,
