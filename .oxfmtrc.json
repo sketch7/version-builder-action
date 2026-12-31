@@ -23,8 +23,7 @@
     ".superpowers",
     ".codebase-memory",
     ".worktrees",
-    ".agents/skills/*",
-    "!.agents/skills/arcane-*"
+    ".agents/skills/**"
   ],
   "overrides": [
     {
