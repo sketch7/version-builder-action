@@ -15,16 +15,7 @@
     ],
     "newlinesBetween": true
   },
-  "ignorePatterns": [
-    "dist/**",
-    "coverage/**",
-    "*.lock",
-    "pnpm-lock.yaml",
-    ".superpowers",
-    ".codebase-memory",
-    ".worktrees",
-    ".agents/skills/**"
-  ],
+  "ignorePatterns": ["dist/**", "coverage/**", "*.lock", "pnpm-lock.yaml", ".superpowers", ".codebase-memory", ".worktrees", ".agents/skills/**"],
   "overrides": [
     {
       "files": ["**/*.json", "**/*.jsonc", "**/*.md"],
